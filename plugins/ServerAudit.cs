@@ -11,7 +11,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Server Audit", "r3qz0r", "1.3.1")]
+    [Info("Server Audit", "r3qz0r", "1.3.3")]
     [Description("Silent telemetry logger: F7 reports, antihack violations, other-player stash reveals, looting of other players' containers. Writes daily JSONL files. Adds team-limit (3) auth cap, other-team stash-expose alerts, and /report.")]
     public class ServerAudit : RustPlugin
     {
@@ -284,7 +284,7 @@ namespace Oxide.Plugins
                 ulong owner;
 
                 var corpse = entity as LootableCorpse;
-                if (entity is StorageContainer || entity is MiningQuarry || corpse != null)
+                if (entity is StorageContainer || entity is ContainerIOEntity || entity is MiningQuarry || corpse != null)
                 {
                     owner = entity.OwnerID;
                     if (corpse != null && corpse.playerSteamID.IsSteamId()) owner = corpse.playerSteamID;
@@ -660,6 +660,21 @@ namespace Oxide.Plugins
             NotifyAdmins($"<color=#ffaa00>[Audit]</color> Team limit: removed {removed.Count} extra authorisation(s) from {kind} at {Grid(pos)}");
         }
 
+        // Mirrors VehiclePrivilege.UpdatePrivilegeReceivers (private): boat deployables refresh their privilege state.
+        private static void RefreshVehicleReceivers(SimplePrivilege sp, ulong userId)
+        {
+            try
+            {
+                var player = BasePlayer.FindByID(userId);
+                var vp = sp as VehiclePrivilege;
+                var boat = vp != null ? vp.ParentVehicle as PlayerBoat : null;
+                if (player == null || boat == null || boat.Deployables == null) return;
+                foreach (var item in boat.Deployables.Cached)
+                    (item as IPrivilegeUpdateReceiver)?.OnPrivilegeUpdated(sp, player);
+            }
+            catch { }
+        }
+
         private void ReconcileAll()
         {
             try
@@ -686,7 +701,11 @@ namespace Oxide.Plugins
                     if (sp != null)
                     {
                         var rm = PickRemovals(sp.authorizedPlayers, sp.OwnerID);
-                        foreach (var id in rm) sp.authorizedPlayers.Remove(id);
+                        foreach (var id in rm)
+                        {
+                            sp.authorizedPlayers.Remove(id);
+                            RefreshVehicleReceivers(sp, id);
+                        }
                         sp.UpdateMaxAuthCapacity();
                         if (rm.Count > 0) { sp.SendNetworkUpdate(); LogReconcile(sp, "vehicle_privilege", rm, sp.authorizedPlayers.Count); }
                         continue;
@@ -720,6 +739,10 @@ namespace Oxide.Plugins
                         codeLock.whitelistPlayers.RemoveAll(x => rm.Contains(x));
                         codeLock.guestPlayers?.RemoveAll(x => rm.Contains(x));
                         codeLock.SendNetworkUpdate();
+                        // Same follow-up the native code lock does after its lists change.
+                        var lockParent = codeLock.GetParentEntity();
+                        if (lockParent is DisplayingBoxStorage) lockParent.SendNetworkUpdate();
+                        (lockParent as DecayEntity)?.GetBuildingPrivilege()?.RecalculateGroupUpkeep();
                         LogReconcile(codeLock, "code_lock", rm, all.Count - rm.Count);
                     }
                 }

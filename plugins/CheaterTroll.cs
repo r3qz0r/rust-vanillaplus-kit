@@ -10,7 +10,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Cheater Troll", "r3qz0r", "1.2.1")]
+    [Info("Cheater Troll", "r3qz0r", "1.2.2")]
     [Description("Admin-only toggles to quietly punish suspected cheaters: nodamage, heal (players AND bases), c4beep, drop, butterfingers. Modes persist across restarts until turned off.")]
     public class CheaterTroll : RustPlugin
     {
@@ -37,12 +37,84 @@ namespace Oxide.Plugins
 
         #region Persistence
 
+        private bool _dataReadFailed;
+
+
+
+        // JObject.Parse silently collapses identically spelled duplicate keys, so scan the raw token stream.
+        private static bool HasDuplicateKeys(string raw)
+        {
+            var stack = new Stack<HashSet<string>>();
+            using (var sr = new System.IO.StringReader(raw))
+            using (var jr = new Newtonsoft.Json.JsonTextReader(sr))
+            {
+                while (jr.Read())
+                {
+                    if (jr.TokenType == Newtonsoft.Json.JsonToken.StartObject) stack.Push(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.EndObject) stack.Pop();
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.PropertyName && stack.Count > 0)
+                        if (!stack.Peek().Add((string)jr.Value)) return true;
+                }
+            }
+            return false;
+        }
+
+        // Existing file must be a JSON object with exactly the expected key spelled exactly (case-sensitive),
+        // no duplicates, otherwise misspelled keys would silently load as empty defaults and be saved back.
+        private static bool SchemaOk(string raw, string key, Newtonsoft.Json.Linq.JTokenType kind)
+        {
+            try
+            {
+                if (HasDuplicateKeys(raw)) return false;
+                var obj = Newtonsoft.Json.Linq.JObject.Parse(raw);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Newtonsoft.Json.Linq.JProperty found = null;
+                foreach (var pr in obj.Properties())
+                {
+                    if (!seen.Add(pr.Name)) return false;
+                    if (pr.Name == key) found = pr;
+                    else return false; // unknown key
+                }
+                if (found == null) return false;
+                return found.Value.Type == kind;
+            }
+            catch { return false; }
+        }
+
+        private bool TryReadRaw(string name, out bool exists)
+        {
+            exists = false;
+            try
+            {
+                var path = System.IO.Path.Combine(Interface.Oxide.DataFileSystem.Directory, name + ".json");
+                exists = System.IO.File.Exists(path);
+                if (!exists) return true;
+                var raw = System.IO.File.ReadAllText(path);
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                return SchemaOk(raw, "Active troll modes by SteamID", Newtonsoft.Json.Linq.JTokenType.Object);
+            }
+            catch { return false; }
+        }
+
         private void LoadData()
         {
             _active.Clear();
+            _dataReadFailed = false;
+            bool exists;
+            if (!TryReadRaw(DataFile, out exists))
+            {
+                _dataReadFailed = true;
+                PrintError($"Could not read {DataFile}.json (empty or invalid). File left unchanged; saves are paused until it is fixed and the plugin reloaded.");
+                return;
+            }
             StoredData data = null;
             try { data = Interface.Oxide.DataFileSystem.ReadObject<StoredData>(DataFile); }
-            catch (Exception ex) { PrintWarning($"Could not read {DataFile}.json: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                _dataReadFailed = true;
+                PrintError($"Could not read {DataFile}.json: {ex.Message}. Saves are paused until the file is fixed and the plugin reloaded.");
+                return;
+            }
             if (data?.Players == null) return;
             foreach (var kv in data.Players)
             {
@@ -55,6 +127,7 @@ namespace Oxide.Plugins
 
         private void SaveData()
         {
+            if (_dataReadFailed) return; // never overwrite a data file that failed to load
             var data = new StoredData();
             foreach (var kv in _active)
             {
@@ -101,6 +174,12 @@ namespace Oxide.Plugins
 
         private void Unload()
         {
+            // Last chance to place items whose drop and restore both failed.
+            foreach (var r in _pendingRecovery)
+                if (!TryPlaceRecovered(r))
+                    PrintWarning("An item from a failed drop could not be placed before unload (item " + (r.Item?.info?.shortname ?? "?") + ").");
+            _pendingRecovery.Clear();
+            _recoveryTimer?.Destroy();
             SaveData();
             foreach (var t in _beepTimers.Values) t?.Destroy();
             foreach (var t in _butterTimers.Values) t?.Destroy();
@@ -382,10 +461,93 @@ namespace Oxide.Plugins
             if (item.info == null || item.info.HasFlag(ItemDefinition.Flag.NoDropping)) return;
             var pos = p.GetDropPosition();
             if (pos == Vector3.zero) return;
-            var dropCheck = Interface.CallHook("CanDropActiveItem", p);
-            if (dropCheck is bool ? !(bool)dropCheck : dropCheck != null) return;
-            item.Drop(pos, p.GetDropVelocity());
+            // Mirror the checks Rust's own drop action (ItemCmd "drop") applies.
+            if (p.IsWounded() || p.IsTransferring()) return;
+            var uidBefore = item.uid;
+            if (Interface.CallHook("OnItemAction", item, "drop", p) != null) return;
+            // Re-check everything: the hook above may have locked, moved or replaced the item.
+            if (p.GetActiveItem() != item || item.uid != uidBefore || item.parent == null) return;
+            if (p.IsDead() || p.IsWounded() || p.IsRestrainedOrSurrendering || p.IsTransferring()) return;
+            if (item.IsLocked() || item.parent.IsLocked() || item.info.HasFlag(ItemDefinition.Flag.NoDropping)) return;
+            if (!p.inventory.CanMoveItemsFrom(item.GetEntityOwner(), item).allowed) return;
+            if (!p.isMounted && !p.HasParent() && !GamePhysics.LineOfSight(p.transform.position, p.eyes.position, 1218519041, 0.1f, 0f)) return;
+            var container = item.parent;
+            int slot = item.position;
+            var dropped = item.Drop(pos, p.GetDropVelocity());
+            if (dropped == null && container != null && item.parent == null && item.IsValid())
+            {
+                // World object was not created: put the item back where it was if that is still allowed.
+                bool restored = false;
+                if (!container.IsLocked() && !container.PlayerItemInputBlocked())
+                    restored = item.MoveToContainer(container, slot, false) || item.MoveToContainer(container, -1, false);
+                if (!restored)
+                {
+                    // Last resort: place it in the world at the player's feet so it is never lost.
+                    try
+                    {
+                        var at = p.transform.position + Vector3.up * 0.5f;
+                        restored = item.CreateWorldObject(at) != null;
+                    }
+                    catch { restored = false; }
+                }
+                if (!restored)
+                {
+                    // Everything failed: keep the item and retry until it can be placed, so it is never lost.
+                    KeepForRecovery(item, container, slot, p.transform.position + Vector3.up * 0.5f);
+                    PrintWarning("Could not drop or restore " + (p.displayName ?? "?") + "'s item yet; retrying until it can be placed.");
+                }
+            }
             p.SendNetworkUpdate();
+        }
+
+        private class PendingRecovery
+        {
+            public Item Item;
+            public ItemContainer Container;
+            public int Slot;
+            public Vector3 Position;
+        }
+
+        private readonly List<PendingRecovery> _pendingRecovery = new List<PendingRecovery>();
+        private Timer _recoveryTimer;
+
+        private void KeepForRecovery(Item item, ItemContainer container, int slot, Vector3 position)
+        {
+            if (item == null) return;
+            _pendingRecovery.Add(new PendingRecovery { Item = item, Container = container, Slot = slot, Position = position });
+            if (_recoveryTimer == null || _recoveryTimer.Destroyed)
+                _recoveryTimer = timer.Every(5f, RetryRecovery);
+        }
+
+        // Places a detached item back without bypassing container locks or input blocks.
+        private static bool TryPlaceRecovered(PendingRecovery r)
+        {
+            var item = r.Item;
+            if (item == null || item.parent != null || item.GetWorldEntity() != null) return true; // already placed or gone
+            try
+            {
+                var c = r.Container;
+                if (c != null && !c.IsLocked() && !c.PlayerItemInputBlocked() &&
+                    (item.MoveToContainer(c, r.Slot, false) || item.MoveToContainer(c, -1, false)))
+                    return true;
+                var owner = c != null ? c.playerOwner : null;
+                if (owner != null && owner.inventory != null)
+                {
+                    foreach (var alt in new[] { owner.inventory.containerMain, owner.inventory.containerBelt })
+                        if (alt != null && alt != c && !alt.IsLocked() && !alt.PlayerItemInputBlocked() && item.MoveToContainer(alt, -1, false))
+                            return true;
+                }
+                if (item.CreateWorldObject(r.Position) != null) return true;
+            }
+            catch { }
+            return item.parent != null || item.GetWorldEntity() != null;
+        }
+
+        private void RetryRecovery()
+        {
+            for (var i = _pendingRecovery.Count - 1; i >= 0; i--)
+                if (TryPlaceRecovered(_pendingRecovery[i])) _pendingRecovery.RemoveAt(i);
+            if (_pendingRecovery.Count == 0 && _recoveryTimer != null) { _recoveryTimer.Destroy(); _recoveryTimer = null; }
         }
 
         // Rust calls OnWeaponReload(BaseProjectile, BasePlayer) when a reload starts.
@@ -416,7 +578,17 @@ namespace Oxide.Plugins
                 return info.InitiatorPlayer;
             }
             var init = info.Initiator;
-            if (init == null) return null;
+            if (init == null)
+            {
+                // Restored RF explosives have a null creator while their creator is offline, but keep the SteamID.
+                ulong rf = PendingRfCreator(info, info.HitEntity as BaseCombatEntity);
+                if (rf.IsSteamId())
+                {
+                    attackerId = rf;
+                    return BasePlayer.FindByID(rf) ?? BasePlayer.FindSleeping(rf);
+                }
+                return null;
+            }
             var bp = init as BasePlayer;
             if (bp != null)
             {
@@ -436,6 +608,49 @@ namespace Oxide.Plugins
                 return creator;
             }
             return null;
+        }
+
+        private static readonly System.Reflection.FieldInfo RfCreatorField =
+            typeof(RFTimedExplosive).GetField("creatorPlayerID", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        // WeaponPrefab is the prefab asset, not the detonating instance, so find the RF explosive that is
+        // exploding this frame near the damage and read its stored creator SteamID.
+        private ulong PendingRfCreator(HitInfo info, BaseCombatEntity target)
+        {
+            if (_rfExplosions.Count == 0 || _rfFrame != UnityEngine.Time.frameCount) return 0;
+            ulong found = 0;
+            foreach (var kv in _rfExplosions)
+            {
+                var pos = kv.Value;
+                bool near = (target != null && Vector3.Distance(target.transform.position, pos) <= 12f) ||
+                            (info.PointStart != Vector3.zero && Vector3.Distance(info.PointStart, pos) <= 1f) ||
+                            (info.PointEnd != Vector3.zero && Vector3.Distance(info.PointEnd, pos) <= 12f);
+                if (!near) continue;
+                if (found != 0 && found != kv.Key) return 0; // ambiguous
+                found = kv.Key;
+            }
+            return found;
+        }
+
+        private readonly List<KeyValuePair<ulong, Vector3>> _rfExplosions = new List<KeyValuePair<ulong, Vector3>>();
+        private int _rfFrame = -1;
+
+        private void OnTimedExplosiveExplode(TimedExplosive explosive, Vector3 pos)
+        {
+            var rf = explosive as RFTimedExplosive;
+            if (rf == null) return;
+            int frame = UnityEngine.Time.frameCount;
+            if (frame != _rfFrame) { _rfExplosions.Clear(); _rfFrame = frame; }
+            ulong id = RfCreatorId(rf);
+            if (id.IsSteamId()) _rfExplosions.Add(new KeyValuePair<ulong, Vector3>(id, pos));
+        }
+
+        private static ulong RfCreatorId(BaseEntity ent)
+        {
+            var rf = ent as RFTimedExplosive;
+            if (rf == null || RfCreatorField == null) return 0;
+            try { return (ulong)RfCreatorField.GetValue(rf); }
+            catch { return 0; }
         }
 
         private static bool IsStructureLike(BaseCombatEntity entity)

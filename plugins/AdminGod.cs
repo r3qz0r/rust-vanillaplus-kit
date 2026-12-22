@@ -9,7 +9,7 @@ using Oxide.Core;
 
 namespace Oxide.Plugins
 {
-    [Info("Admin God", "r3qz0r", "1.2.0")]
+    [Info("Admin God", "r3qz0r", "1.2.1")]
     [Description("Admin-only /god mode: no incoming damage, no bleeding/radiation/poison/temperature/drowning damage, health/food/water topped up, protected from being looted. Persists across restarts. Silent to other players.")]
     public class AdminGod : RustPlugin
     {
@@ -27,9 +27,78 @@ namespace Oxide.Plugins
 
         #region Data
 
+        private bool _dataReadFailed;
+
+        // Reads the persisted file without letting Oxide replace an empty/null file with defaults.
+        // Returns false if an existing file could not be read (it is then left untouched).
+
+
+        // JObject.Parse silently collapses identically spelled duplicate keys, so scan the raw token stream.
+        private static bool HasDuplicateKeys(string raw)
+        {
+            var stack = new Stack<HashSet<string>>();
+            using (var sr = new System.IO.StringReader(raw))
+            using (var jr = new Newtonsoft.Json.JsonTextReader(sr))
+            {
+                while (jr.Read())
+                {
+                    if (jr.TokenType == Newtonsoft.Json.JsonToken.StartObject) stack.Push(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.EndObject) stack.Pop();
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.PropertyName && stack.Count > 0)
+                        if (!stack.Peek().Add((string)jr.Value)) return true;
+                }
+            }
+            return false;
+        }
+
+        // Existing file must be a JSON object with exactly the expected key spelled exactly (case-sensitive),
+        // no duplicates, otherwise misspelled keys would silently load as empty defaults and be saved back.
+        private static bool SchemaOk(string raw, string key, Newtonsoft.Json.Linq.JTokenType kind)
+        {
+            try
+            {
+                if (HasDuplicateKeys(raw)) return false;
+                var obj = Newtonsoft.Json.Linq.JObject.Parse(raw);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Newtonsoft.Json.Linq.JProperty found = null;
+                foreach (var pr in obj.Properties())
+                {
+                    if (!seen.Add(pr.Name)) return false;
+                    if (pr.Name == key) found = pr;
+                    else return false; // unknown key
+                }
+                if (found == null) return false;
+                return found.Value.Type == kind;
+            }
+            catch { return false; }
+        }
+
+        private bool TryReadRaw(string name, out string raw, out bool exists)
+        {
+            raw = null; exists = false;
+            try
+            {
+                var path = System.IO.Path.Combine(Interface.Oxide.DataFileSystem.Directory, name + ".json");
+                exists = System.IO.File.Exists(path);
+                if (!exists) return true;
+                raw = System.IO.File.ReadAllText(path);
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                return SchemaOk(raw, "Godded SteamIDs", Newtonsoft.Json.Linq.JTokenType.Array);
+            }
+            catch { return false; }
+        }
+
         private void LoadData()
         {
             _godded.Clear();
+            _dataReadFailed = false;
+            string raw; bool exists;
+            if (!TryReadRaw(DataFile, out raw, out exists))
+            {
+                _dataReadFailed = true;
+                PrintError($"Could not read {DataFile}.json (empty or invalid). God-mode list left unchanged on disk; saves are paused until the file is fixed and the plugin reloaded.");
+                return;
+            }
             try
             {
                 var data = Interface.Oxide.DataFileSystem.ReadObject<StoredData>(DataFile);
@@ -40,11 +109,16 @@ namespace Oxide.Plugins
                         if (ulong.TryParse(s, out id)) _godded.Add(id);
                     }
             }
-            catch (Exception ex) { PrintWarning($"Could not read {DataFile}.json: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                _dataReadFailed = true;
+                PrintError($"Could not read {DataFile}.json: {ex.Message}. Saves are paused until the file is fixed and the plugin reloaded.");
+            }
         }
 
         private void SaveData()
         {
+            if (_dataReadFailed) return; // never overwrite a data file that failed to load
             var data = new StoredData { Godded = _godded.Select(i => i.ToString()).OrderBy(s => s).ToList() };
             try { Interface.Oxide.DataFileSystem.WriteObject(DataFile, data); }
             catch (Exception ex) { PrintError($"Could not write {DataFile}.json: {ex.Message}"); }

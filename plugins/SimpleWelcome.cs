@@ -8,7 +8,7 @@ using Oxide.Core.Plugins;
 
 namespace Oxide.Plugins
 {
-    [Info("Simple Welcome", "r3qz0r", "1.2.0")]
+    [Info("Simple Welcome", "r3qz0r", "1.2.1")]
     [Description("Brief join welcome, /rules, and a scannable /info command list, plus /home help|set|cancel aliases.")]
     public class SimpleWelcome : RustPlugin
     {
@@ -146,10 +146,14 @@ namespace Oxide.Plugins
             {
                 "<color=#ffffff>Welcome to</color> " + Header,
                 "<color=#ffd27f>Gather:</color> 2x mining & wood | 5,000 raw resource stacks",
-                "<color=#ffd27f>Raiding:</color> Weekend-only (Fri 18:00 - Sun 23:59 UTC) - " + C + "/raid" + E + " for status",
+            };
+            if (plugins.Find("WeekendRaid") != null)
+                lines.Add("<color=#ffd27f>Raiding:</color> Weekend-only - " + C + "/raid" + E + " for the schedule and status");
+            lines.AddRange(new[]
+            {
                 "<color=#ffd27f>Wipe:</color> Monthly force wipe (first Thursday) - blueprints preserved",
                 "<color=#cccccc>Type " + C + "/rules" + E + " for all rules | " + C + "/info" + E + " for server commands</color>"
-            };
+            });
             player.ChatMessage(string.Join("\n", lines));
         }
 
@@ -159,25 +163,29 @@ namespace Oxide.Plugins
             {
                 Header,
                 "<color=#ffd27f>Gather & Stacks:</color> 2x mining & wood | 5,000 raw resource stacks",
-                "<color=#ffd27f>Raiding:</color> Weekend-only (Fri 18:00 - Sun 23:59 UTC) - type " + C + "/raid" + E + " to check status",
+            };
+            if (plugins.Find("WeekendRaid") != null)
+                lines.Add("<color=#ffd27f>Raiding:</color> Weekend-only - type " + C + "/raid" + E + " for the schedule and status");
+            lines.AddRange(new[]
+            {
                 "<color=#ffd27f>Nights:</color> Half-length nights (~7 min)",
                 "<color=#ffd27f>Prison Wallet:</color> 4-slot keep-on-death pouch (HUD icon, raid items blocked, persists across wipes)",
                 "<color=#ffd27f>Wipe:</color> Monthly force wipe (first Thursday) - map wipes, blueprints preserved",
                 "<color=#ffd27f>QoL:</color> " + QolLine(),
                 "<color=#cccccc>Type " + C + "/info" + E + " for server commands</color>"
-            };
+            });
             player.ChatMessage(string.Join("\n", lines));
         }
 
         private void SendInfo(BasePlayer player)
         {
             var lines = new List<string> { "<color=#ff8c1a>Server commands</color> <color=#cccccc>- type " + C + "/rules" + E + " for server rules</color>" };
-            lines.Add(C + "/raid" + E + " - raid window status");
+            if (plugins.Find("WeekendRaid") != null) lines.Add(C + "/raid" + E + " - raid window status");
             if (plugins.Find("NTeleportation") != null) lines.Add(C + "/home" + E + " - home teleport, 1 home (" + C + "/home help" + E + ")");
             if (plugins.Find("RemoverTool") != null) lines.Add(C + "/remove" + E + " - remove tool (" + C + "/remove help" + E + ")");
             if (plugins.Find("FurnaceSplitter") != null) lines.Add(C + "/fs" + E + " - furnace splitter on/off");
             if (plugins.Find("AutomaticAuthorization") != null) lines.Add(C + "/autoauth" + E + " - team auto-auth (" + C + "/autoauth help" + E + ")");
-            lines.Add(C + "/report" + E + " - report a player or issue (" + C + "/report help" + E + ")");
+            if (plugins.Find("ServerAudit") != null) lines.Add(C + "/report" + E + " - report a player or issue (" + C + "/report help" + E + ")");
             player.ChatMessage(string.Join("\n", lines));
         }
 

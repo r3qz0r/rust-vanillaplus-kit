@@ -19,7 +19,7 @@ decayentity.demolish_seconds "1800"
 
 - `relationshipmanager.maxteamsize "3"` limits in-game teams to trios.
 - `decayentity.demolish_seconds "1800"` gives a 30-minute hammer demolish window (vanilla default is 600).
-- ServerAudit sets `server.max_privilege_auths` to 3 while it is loaded (and restores the previous value on unload) so tool cupboards and vehicle privileges refuse a 4th authorisation on every path.
+- ServerAudit sets `server.max_privilege_auths` to 3 while it is loaded (and restores the previous value on unload) so tool cupboards and vehicle privileges refuse a 4th authorisation on normal player actions; admin commands and other plugins that edit the lists directly are corrected by the periodic sweep.
 - Keep RCON credentials, server IP and ports out of any file you share.
 
 ## 2. Plugins
@@ -28,7 +28,7 @@ Copy the plugins you want from `plugins/` into `oxide/plugins/`.
 
 | Plugin | Suggested use |
 |---|---|
-| WeekendRaid | Weekend-only raiding. Default window Fri 18:00 - Sun 23:59 in UTC; set `UTC offset for schedule (hours) - 0 = UTC` in `oxide/config/WeekendRaid.json` for your community's timezone. Days are English day names, times are `HH:mm` (24 h). If the schedule is invalid, scheduled raiding stays blocked and a warning is printed. |
+| WeekendRaid | Weekend-only raiding. Default window Fri 18:00 - Sun 23:59 in UTC; set `UTC offset for schedule (hours) - 0 = UTC` in `oxide/config/WeekendRaid.json` for your community's timezone. Days are English day names, times are `HH:mm` (24 h). If the schedule is invalid, scheduled raiding stays blocked and a warning is printed. If the start and end fall on the same moment (for example Monday 00:00 to Sunday), the window has zero length and scheduled raiding stays closed; use the admin override to keep raiding open. If the config file is missing, Oxide creates a new one with the defaults; an existing file with an invalid schedule is left unchanged and keeps scheduled raiding blocked. An admin override takes precedence over the schedule. |
 | ShortNight | Half-length nights. |
 | InventorySort | SORT button on the inventory screen. |
 | SimpleWelcome | Join welcome, `/rules`, `/info`. Edit the text in the `.cs` file to match your rules. |
@@ -42,7 +42,7 @@ Copy the plugins you want from `plugins/` into `oxide/plugins/`.
 - Changing a code lock's main or guest code is blocked if the resulting combined main + guest list would have more than 3 players.
 - Friend-list bulk authorisation raises no Oxide hook. Cupboards and vehicle privileges are capped natively by `server.max_privilege_auths 3`. Auto turrets ignore that setting, so ServerAudit also sweeps every 5 seconds (and just after a turret loot session ends) and removes any authorisations above 3 on cupboards, vehicle privileges, auto turrets and code locks (keeping the owner). It logs `team_limit_reconciled` and alerts online admins. Turret bulk authorisation can therefore exceed 3 only until the next sweep.
 - WeekendRaid cannot protect wallpaper: Rust applies wallpaper damage and removal outside the damage hooks plugins can block, so wallpaper is cosmetic and may still be damaged during protected hours.
-- Server admins are not blocked when authorising, but the sweep still trims lists above 3.
+- The plugin hooks do not block server admins when authorising, but normal cupboard/vehicle authorisation still goes through the native capacity check, and the sweep trims any list above 3.
 
 ### Raid protection (WeekendRaid)
 

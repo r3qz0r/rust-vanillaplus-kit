@@ -10,7 +10,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Weekend Raid", "r3qz0r", "1.3.0")]
+    [Info("Weekend Raid", "r3qz0r", "1.4.0")]
     [Description("Weekend-only raiding: open Fri 18:00 - Sun 23:59 UTC, blocked otherwise. Schedule uses UTC, immune to host clock/DST and restarts.")]
     public class WeekendRaid : RustPlugin
     {
@@ -23,9 +23,16 @@ namespace Oxide.Plugins
         private bool _lastOpen;
         private readonly Dictionary<ulong, float> _lastMsg = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, KeyValuePair<ulong, double>> _explosiveOwners = new Dictionary<ulong, KeyValuePair<ulong, double>>();
-        private ulong _pendingExplosionOwner;
+        private struct PendingExplosion
+        {
+            public ulong Owner;
+            public Vector3 Pos;
+            public uint PrefabId;
+        }
+
+        private BaseCombatEntity _damageTarget;
+        private readonly List<PendingExplosion> _pendingExplosions = new List<PendingExplosion>();
         private int _pendingExplosionFrame = -1;
-        private Vector3 _pendingExplosionPos;
         private const float PendingExplosionRadius = 12f;
         private bool _scheduleValid = true;
 
@@ -74,13 +81,15 @@ namespace Oxide.Plugins
         {
             public string Override = "auto"; // auto | open | closed
             public Dictionary<string, string> ExplosiveOwners = new Dictionary<string, string>(); // net id -> "owner|unix seconds"
+            public string SaveId; // SaveRestore.WipeId the explosive memory belongs to (network ids are reused across saves)
         }
 
         protected override void LoadDefaultConfig() => _config = new Configuration();
 
         protected override void LoadConfig()
         {
-            base.LoadConfig();
+            try { base.LoadConfig(); }
+            catch (Exception ex) { PrintWarning("Could not create the default config: " + ex.Message); }
             bool existed = false;
             string raw = null;
             try { existed = System.IO.File.Exists(Config.Filename); if (existed) raw = System.IO.File.ReadAllText(Config.Filename); } catch { }
@@ -118,9 +127,60 @@ namespace Oxide.Plugins
                 problems.Add($"invalid UTC offset '{_config.UtcOffsetHours}' (use -14 to 14)");
             if (_config.MessageCooldown < 0f || float.IsNaN(_config.MessageCooldown)) _config.MessageCooldown = 5f;
             _scheduleValid = problems.Count == 0;
+            if (_scheduleValid && WindowLengthMinutes() <= 0)
+                PrintWarning("Raid window start and end fall on the same moment, so the scheduled window has zero length and scheduled raiding stays closed. " +
+                             "For an always-open server use 'weekendraid open'. To open from Monday 00:00, the window must start before the end of Sunday.");
             if (!_scheduleValid)
                 PrintWarning("Invalid raid schedule in config: " + string.Join("; ", problems.ToArray()) +
                              ". Scheduled raiding stays BLOCKED until the config is fixed (admin overrides still work).");
+        }
+
+
+        // JObject.Parse silently collapses identically spelled duplicate keys, so scan the raw token stream.
+        private static bool HasDuplicateKeys(string raw)
+        {
+            var stack = new Stack<HashSet<string>>();
+            using (var sr = new System.IO.StringReader(raw))
+            using (var jr = new Newtonsoft.Json.JsonTextReader(sr))
+            {
+                while (jr.Read())
+                {
+                    if (jr.TokenType == Newtonsoft.Json.JsonToken.StartObject) stack.Push(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.EndObject) stack.Pop();
+                    else if (jr.TokenType == Newtonsoft.Json.JsonToken.PropertyName && stack.Count > 0)
+                        if (!stack.Peek().Add((string)jr.Value)) return true;
+                }
+            }
+            return false;
+        }
+
+        // Newtonsoft matches property names case-insensitively and lets a later duplicate win, so
+        // "override"/"Override" pairs or repeated keys could change the meaning of a file. Reject them.
+        private static string DuplicateKeyProblem(Newtonsoft.Json.Linq.JObject obj)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pr in obj.Properties())
+                if (!seen.Add(pr.Name)) return "duplicate key '" + pr.Name + "'";
+            return null;
+        }
+
+        // Newtonsoft coerces values (e.g. the string "1,0" becomes 10, the number 2 becomes true),
+        // which could shift or open the raid window. Require the JSON types the file is written with.
+        private static string ValueTypeProblem(Newtonsoft.Json.Linq.JObject obj)
+        {
+            var numbers = new HashSet<string> { "UTC offset for schedule (hours) - 0 = UTC", "Message cooldown per player (seconds)" };
+            var strings = new HashSet<string> { "Raid window start (day of week)", "Raid window start (HH:mm)", "Raid window last day (day of week) - window stays open until the end of this day", "Chat prefix" };
+            var bools = new HashSet<string> { "Protect player-owned entities that are not covered by any tool cupboard", "Allow damage to twig building blocks", "Announce in global chat when the raid window opens/closes", "Allow teammates of authorised players or of the entity owner to damage bases outside raid hours", "Block unattributed explosion and fire damage to protected bases outside raid hours" };
+            foreach (var pr in obj.Properties())
+            {
+                var t = pr.Value.Type;
+                bool ok = true;
+                if (numbers.Contains(pr.Name)) ok = t == Newtonsoft.Json.Linq.JTokenType.Integer || t == Newtonsoft.Json.Linq.JTokenType.Float;
+                else if (strings.Contains(pr.Name)) ok = t == Newtonsoft.Json.Linq.JTokenType.String;
+                else if (bools.Contains(pr.Name)) ok = t == Newtonsoft.Json.Linq.JTokenType.Boolean;
+                if (!ok) return "'" + pr.Name + "' has the wrong value type (" + t + ")";
+            }
+            return null;
         }
 
         // Missing or misspelled schedule keys would silently fall back to defaults (e.g. a shortened
@@ -130,6 +190,9 @@ namespace Oxide.Plugins
             try
             {
                 var obj = Newtonsoft.Json.Linq.JObject.Parse(raw);
+                if (HasDuplicateKeys(raw)) throw new Exception("duplicate key");
+                string dup = DuplicateKeyProblem(obj);
+                if (dup != null) throw new Exception(dup);
                 var required = new[]
                 {
                     "UTC offset for schedule (hours) - 0 = UTC",
@@ -137,6 +200,8 @@ namespace Oxide.Plugins
                     "Raid window start (HH:mm)",
                     "Raid window last day (day of week) - window stays open until the end of this day"
                 };
+                string typeProblem = ValueTypeProblem(obj);
+                if (typeProblem != null) throw new Exception(typeProblem);
                 var missing = required.Where(k => obj.Property(k) == null).ToList();
                 var known = typeof(Configuration).GetFields().Select(f => f.GetCustomAttributes(typeof(JsonPropertyAttribute), true).Cast<JsonPropertyAttribute>().FirstOrDefault()?.PropertyName).Where(n => n != null).ToList();
                 var unknown = obj.Properties().Select(pr => pr.Name).Where(n => !known.Contains(n)).ToList();
@@ -177,9 +242,63 @@ namespace Oxide.Plugins
             return true;
         }
 
-        protected override void SaveConfig() => Config.WriteObject(_config);
+        protected override void SaveConfig()
+        {
+            try { Config.WriteObject(_config); }
+            catch (Exception ex) { PrintWarning("Could not write the WeekendRaid config: " + ex.Message); }
+        }
 
         private bool _dataReadFailed;
+
+        private static string DataPath() =>
+            System.IO.Path.Combine(Interface.Oxide.DataFileSystem.Directory, "WeekendRaid.json");
+
+        private static string CurrentSaveId()
+        {
+            try { return SaveRestore.WipeId ?? ""; } catch { return ""; }
+        }
+
+        private Dictionary<string, string> _pendingOwners;
+        private bool _saveChecked;
+
+        // Persisted explosive owners are only used once the current save identity is known and matches.
+        // Returns true when the records may be used.
+        private bool EnsureSaveChecked()
+        {
+            if (_saveChecked) return true;
+            string cur = CurrentSaveId();
+            if (string.IsNullOrEmpty(cur)) return false; // save identity not known yet: don't use persisted records
+            _saveChecked = true;
+            if (_data.SaveId != cur)
+            {
+                // Different save, or records written before save ids were stored: network ids may be reused.
+                bool had = _pendingOwners != null && _pendingOwners.Count > 0;
+                _explosiveOwners.Clear();
+                _pendingOwners = null;
+                if (had || _data.SaveId != null) Puts("Save changed or unknown: cleared remembered explosive owners.");
+            }
+            else if (_pendingOwners != null)
+            {
+                LoadOwners(_pendingOwners);
+                _pendingOwners = null;
+            }
+            _data.SaveId = cur;
+            return true;
+        }
+
+        private void LoadOwners(Dictionary<string, string> owners)
+        {
+            foreach (var kv in owners)
+            {
+                ulong netId, owner;
+                var parts = (kv.Value ?? "").Split('|');
+                double t;
+                if (!ulong.TryParse(kv.Key, out netId) || parts.Length != 2 || !ulong.TryParse(parts[0], out owner)) continue;
+                if (!double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out t)) continue;
+                if (Now() - t > ExplosiveMemorySeconds) continue;
+                _explosiveOwners[netId] = new KeyValuePair<ulong, double>(owner, t);
+            }
+        }
 
         private void LoadData()
         {
@@ -188,6 +307,20 @@ namespace Oxide.Plugins
             try { exists = Interface.Oxide.DataFileSystem.ExistsDatafile(Name); } catch { exists = true; }
             try
             {
+                if (exists)
+                {
+                    // Oxide's ReadObject silently replaces an empty / JSON null file (and a missing "Override")
+                    // with defaults, which would lose a forced closure. Inspect the raw file first.
+                    string rawData = System.IO.File.ReadAllText(DataPath());
+                    if (string.IsNullOrWhiteSpace(rawData)) throw new Exception("data file is empty");
+                    var obj = Newtonsoft.Json.Linq.JObject.Parse(rawData);
+                    if (HasDuplicateKeys(rawData)) throw new Exception("duplicate key");
+                    string dupData = DuplicateKeyProblem(obj);
+                    if (dupData != null) throw new Exception(dupData);
+                    var ov = obj.Properties().FirstOrDefault(pr => pr.Name == "Override");
+                    if (ov == null || ov.Value.Type != Newtonsoft.Json.Linq.JTokenType.String)
+                        throw new Exception("data file has no valid Override value");
+                }
                 _data = Interface.Oxide.DataFileSystem.ReadObject<StoredData>(Name);
                 if (_data == null) throw new Exception("data file is empty");
             }
@@ -209,30 +342,36 @@ namespace Oxide.Plugins
             }
             if (_data.Override == null) _data.Override = "auto";
             _explosiveOwners.Clear();
-            if (_data.ExplosiveOwners == null) return;
-            foreach (var kv in _data.ExplosiveOwners)
+            _pendingOwners = _data.ExplosiveOwners != null ? new Dictionary<string, string>(_data.ExplosiveOwners) : null;
+            _saveChecked = false;
+            if (!EnsureSaveChecked() || _data.ExplosiveOwners == null) return;
+        }
+
+        private bool SaveData()
+        {
+            try { return SaveDataCore(); }
+            catch (Exception ex)
             {
-                ulong netId, owner;
-                var parts = (kv.Value ?? "").Split('|');
-                double t;
-                if (!ulong.TryParse(kv.Key, out netId) || parts.Length != 2 || !ulong.TryParse(parts[0], out owner)) continue;
-                if (!double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out t)) continue;
-                if (Now() - t > ExplosiveMemorySeconds) continue;
-                _explosiveOwners[netId] = new KeyValuePair<ulong, double>(owner, t);
+                PrintError("Could not save " + Name + " data: " + ex.Message + ". Will retry on the next periodic save.");
+                return false;
             }
         }
 
-        private void SaveData()
+        private bool SaveDataCore()
         {
-            if (_dataReadFailed && _data.Override == "closed") return; // don't overwrite a data file that failed to load
+            if (_dataReadFailed && _data.Override == "closed") return false; // don't overwrite a data file that failed to load
+            if (string.IsNullOrEmpty(_data.SaveId)) _data.SaveId = CurrentSaveId();
 
             if (_data.ExplosiveOwners == null) _data.ExplosiveOwners = new Dictionary<string, string>();
             _data.ExplosiveOwners.Clear();
             double now = Now();
+            if (!_saveChecked && _pendingOwners != null)
+                foreach (var kv in _pendingOwners) _data.ExplosiveOwners[kv.Key] = kv.Value;
             foreach (var kv in _explosiveOwners)
                 if (now - kv.Value.Value <= ExplosiveMemorySeconds)
                     _data.ExplosiveOwners[kv.Key.ToString()] = kv.Value.Key.ToString() + "|" + kv.Value.Value.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
             Interface.Oxide.DataFileSystem.WriteObject(Name, _data);
+            return true;
         }
 
         #endregion
@@ -255,6 +394,16 @@ namespace Oxide.Plugins
         {
             int dow = ((int)t.DayOfWeek + 6) % 7; // Monday = 0 ... Sunday = 6
             return dow * 1440.0 + t.TimeOfDay.TotalMinutes;
+        }
+
+        private double WindowLengthMinutes()
+        {
+            DayOfWeek sd, ed; TimeSpan st;
+            if (!TryParseDay(_config.StartDay, out sd) || !TryParseDay(_config.EndDay, out ed) || !TryParseTime(_config.StartTime, out st)) return -1;
+            double start = (((int)sd + 6) % 7) * 1440.0 + st.TotalMinutes;
+            double end = ((((int)ed + 6) % 7) + 1) * 1440.0;
+            const double week = 7 * 1440.0;
+            return ((end - start) % week + week) % week;
         }
 
         private bool ScheduleOpen(DateTime local)
@@ -315,6 +464,7 @@ namespace Oxide.Plugins
 
         private void OnServerInitialized()
         {
+            EnsureSaveChecked();
             _lastOpen = RaidingOpen();
             Puts(StateText());
             _tick = timer.Every(10f, CheckTransition);
@@ -411,6 +561,7 @@ namespace Oxide.Plugins
         private bool LookupOwner(ulong netId, out ulong owner)
         {
             owner = 0;
+            if (!EnsureSaveChecked()) return false;
             KeyValuePair<ulong, double> rec;
             if (!_explosiveOwners.TryGetValue(netId, out rec)) return false;
             if (Now() - rec.Value > ExplosiveMemorySeconds) { _explosiveOwners.Remove(netId); return false; }
@@ -433,30 +584,53 @@ namespace Oxide.Plugins
         // Runs just before the explosion applies its damage, so unattributed splash can use the explosive's creator.
         private void OnTimedExplosiveExplode(TimedExplosive explosive, Vector3 pos)
         {
-            _pendingExplosionOwner = 0;
-            _pendingExplosionFrame = UnityEngine.Time.frameCount;
-            _pendingExplosionPos = pos;
+            int frame = UnityEngine.Time.frameCount;
+            if (frame != _pendingExplosionFrame) { _pendingExplosions.Clear(); _pendingExplosionFrame = frame; }
             if (explosive == null) return;
+            _pendingExplosions.Add(new PendingExplosion { Owner = ExplosionOwner(explosive), Pos = pos, PrefabId = explosive.prefabID });
+        }
+
+        private ulong ExplosionOwner(TimedExplosive explosive)
+        {
             var creator = explosive.creatorEntity as BasePlayer;
-            if (creator != null && !creator.IsNpc) { _pendingExplosionOwner = (ulong)creator.userID; return; }
+            if (creator != null && !creator.IsNpc) return (ulong)creator.userID;
             ulong owner;
-            if (explosive.net != null && LookupOwner(explosive.net.ID.Value, out owner)) { _pendingExplosionOwner = owner; return; }
+            if (explosive.net != null && LookupOwner(explosive.net.ID.Value, out owner)) return owner;
             ulong rfOwner = RfCreatorId(explosive);
-            if (rfOwner.IsSteamId()) { _pendingExplosionOwner = rfOwner; return; }
-            if (explosive.OwnerID.IsSteamId()) _pendingExplosionOwner = explosive.OwnerID;
+            if (rfOwner.IsSteamId()) return rfOwner;
+            if (explosive.OwnerID.IsSteamId()) return explosive.OwnerID;
+            return 0;
+        }
+
+        // Attributes damage with no initiator to the explosion being processed, but only when that is unambiguous:
+        // every explosion recorded this frame that is near the target and matches the damage's weapon prefab
+        // must point to the same player. Otherwise the damage stays unattributed (and is blocked if configured).
+        private ulong PendingExplosionOwner(HitInfo info, BaseCombatEntity target)
+        {
+            if (_pendingExplosions.Count == 0 || _pendingExplosionFrame != UnityEngine.Time.frameCount) return 0;
+            if (!info.damageTypes.Has(Rust.DamageType.Explosion)) return 0;
+            // Radius damage always carries the explosive prefab and the explosion centre (PointStart).
+            // Without both, the damage cannot be tied to a recorded explosion: leave it unattributed.
+            if (info.WeaponPrefab == null) return 0;
+            uint weapon = info.WeaponPrefab.prefabID;
+            ulong found = 0;
+            foreach (var pe in _pendingExplosions)
+            {
+                if (pe.PrefabId != weapon) continue;
+                // Radius damage carries the explosion centre in PointStart; direct parent hits leave it unset.
+                if (info.PointStart != Vector3.zero && Vector3.Distance(info.PointStart, pe.Pos) > 1f) continue;
+                bool near = (target != null && Vector3.Distance(target.transform.position, pe.Pos) <= PendingExplosionRadius) ||
+                            (info.PointEnd != Vector3.zero && Vector3.Distance(info.PointEnd, pe.Pos) <= PendingExplosionRadius);
+                if (!near) continue;
+                if (pe.Owner == 0) return 0; // a nearby explosion with unknown owner: ambiguous
+                if (found != 0 && found != pe.Owner) return 0; // nearby explosions from different players: ambiguous
+                found = pe.Owner;
+            }
+            return found;
         }
 
         // Returns the responsible player ID, or 0 if no player is behind the damage.
         // environmental = true when a non-player entity (heli, Bradley, NPC, animal...) caused it.
-        private BaseCombatEntity _damageTarget;
-
-        private bool NearPendingExplosion(HitInfo info, BaseCombatEntity target)
-        {
-            if (target != null && Vector3.Distance(target.transform.position, _pendingExplosionPos) <= PendingExplosionRadius) return true;
-            if (info.PointEnd != Vector3.zero && Vector3.Distance(info.PointEnd, _pendingExplosionPos) <= PendingExplosionRadius) return true;
-            return false;
-        }
-
         private ulong FindAttackerId(HitInfo info, out BasePlayer attacker, out bool environmental)
         {
             attacker = null;
@@ -491,9 +665,8 @@ namespace Oxide.Plugins
                 return 0; // player explosive/fire whose creator is unknown
             }
             // No initiator: use the explosion that is currently being processed, if any.
-            if (_pendingExplosionOwner != 0 && _pendingExplosionFrame == UnityEngine.Time.frameCount &&
-                info.damageTypes.Has(Rust.DamageType.Explosion) && NearPendingExplosion(info, _damageTarget))
-                return WithPlayer(_pendingExplosionOwner, out attacker);
+            ulong pending = PendingExplosionOwner(info, _damageTarget);
+            if (pending != 0) return WithPlayer(pending, out attacker);
             return 0;
         }
 
@@ -628,17 +801,17 @@ namespace Oxide.Plugins
             {
                 case "open":
                 case "on":
-                    _data.Override = "open"; SaveData(); CheckTransition();
-                    return "Override set: raiding FORCED OPEN (persists across restarts until 'auto'). " + StateText();
+                    _data.Override = "open"; _dataReadFailed = false; { bool savedOk = SaveData(); CheckTransition();
+                    return "Override set: raiding FORCED OPEN (persists across restarts until 'auto'). " + StateText() + (savedOk ? "" : " WARNING: could not save; this change may not survive a restart."); }
                 case "close":
                 case "closed":
                 case "off":
                 case "block":
-                    _data.Override = "closed"; SaveData(); CheckTransition();
-                    return "Override set: raiding FORCED BLOCKED (persists across restarts until 'auto'). " + StateText();
+                    _data.Override = "closed"; _dataReadFailed = false; { bool savedOk = SaveData(); CheckTransition();
+                    return "Override set: raiding FORCED BLOCKED (persists across restarts until 'auto'). " + StateText() + (savedOk ? "" : " WARNING: could not save; this change may not survive a restart."); }
                 case "auto":
-                    _data.Override = "auto"; SaveData(); CheckTransition();
-                    return "Override cleared: following the weekend schedule. " + StateText();
+                    _data.Override = "auto"; _dataReadFailed = false; { bool savedOk = SaveData(); CheckTransition();
+                    return "Override cleared: following the weekend schedule. " + StateText() + (savedOk ? "" : " WARNING: could not save; this change may not survive a restart."); }
                 default:
                     return "Usage: weekendraid [status|open|close|auto]";
             }
