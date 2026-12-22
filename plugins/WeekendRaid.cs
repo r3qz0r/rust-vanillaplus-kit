@@ -109,6 +109,13 @@ namespace Oxide.Plugins
             }
             ValidateConfig();
             if (_scheduleValid && existed) CheckSchema(raw);
+            if (!_scheduleValid)
+            {
+                // The file was deserialized before validation, so wrong-typed values may have been coerced
+                // (e.g. 0 -> false). Never act on them: use safe defaults (full protection) with raiding closed.
+                _config = new Configuration();
+                PrintWarning("WeekendRaid is using safe default protection settings in memory until the config is fixed and the plugin reloaded.");
+            }
             // Only write defaults on first install or when the file is valid; never rewrite a broken config.
             if (!existed) { try { SaveConfig(); } catch (Exception ex) { PrintWarning($"Could not write default config: {ex.Message}"); } }
             else if (_scheduleValid) { try { SaveConfig(); } catch (Exception ex) { PrintWarning($"Could not update config: {ex.Message}"); } }

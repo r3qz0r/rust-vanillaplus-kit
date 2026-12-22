@@ -277,8 +277,14 @@ namespace Oxide.Plugins
         {
             if (item == null) return true;
             if (item.contents != null && item.contents.itemList != null && item.contents.itemList.Count > 0) return true;
-            var projectile = item.GetHeldEntity() as BaseProjectile;
+            var held = item.GetHeldEntity();
+            var projectile = held as BaseProjectile;
             if (projectile != null && projectile.primaryMagazine != null && projectile.primaryMagazine.contents > 0) return true;
+            // Chainsaws and flamethrowers keep loaded fuel in their own ammo field.
+            var chainsaw = held as Chainsaw;
+            if (chainsaw != null && chainsaw.ammo > 0) return true;
+            var flame = held as FlameThrower;
+            if (flame != null && flame.ammo > 0) return true;
             return false;
         }
 

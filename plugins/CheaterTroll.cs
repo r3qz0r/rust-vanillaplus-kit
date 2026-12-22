@@ -493,7 +493,7 @@ namespace Oxide.Plugins
                 if (!restored)
                 {
                     // Everything failed: keep the item and retry until it can be placed, so it is never lost.
-                    KeepForRecovery(item, container, slot, p.transform.position + Vector3.up * 0.5f);
+                    KeepForRecovery(item, container, slot, p.transform.position + Vector3.up * 0.5f, (ulong)p.userID);
                     PrintWarning("Could not drop or restore " + (p.displayName ?? "?") + "'s item yet; retrying until it can be placed.");
                 }
             }
@@ -506,15 +506,16 @@ namespace Oxide.Plugins
             public ItemContainer Container;
             public int Slot;
             public Vector3 Position;
+            public ulong OwnerId;
         }
 
         private readonly List<PendingRecovery> _pendingRecovery = new List<PendingRecovery>();
         private Timer _recoveryTimer;
 
-        private void KeepForRecovery(Item item, ItemContainer container, int slot, Vector3 position)
+        private void KeepForRecovery(Item item, ItemContainer container, int slot, Vector3 position, ulong ownerId)
         {
             if (item == null) return;
-            _pendingRecovery.Add(new PendingRecovery { Item = item, Container = container, Slot = slot, Position = position });
+            _pendingRecovery.Add(new PendingRecovery { Item = item, Container = container, Slot = slot, Position = position, OwnerId = ownerId });
             if (_recoveryTimer == null || _recoveryTimer.Destroyed)
                 _recoveryTimer = timer.Every(5f, RetryRecovery);
         }
@@ -526,14 +527,18 @@ namespace Oxide.Plugins
             if (item == null || item.parent != null || item.GetWorldEntity() != null) return true; // already placed or gone
             try
             {
-                var c = r.Container;
-                if (c != null && !c.IsLocked() && !c.PlayerItemInputBlocked() &&
-                    (item.MoveToContainer(c, r.Slot, false) || item.MoveToContainer(c, -1, false)))
-                    return true;
-                var owner = c != null ? c.playerOwner : null;
-                if (owner != null && owner.inventory != null)
+                // Only ever put the item back into the original owner's own inventory. Containers are pooled
+                // and can be reused by another player, so never trust the saved container reference alone.
+                var owner = BasePlayer.FindByID(r.OwnerId);
+                var inv = owner != null ? owner.inventory : null;
+                if (inv != null)
                 {
-                    foreach (var alt in new[] { owner.inventory.containerMain, owner.inventory.containerBelt })
+                    var c = r.Container;
+                    bool cOwned = c != null && (c == inv.containerMain || c == inv.containerBelt || c == inv.containerWear);
+                    if (cOwned && !c.IsLocked() && !c.PlayerItemInputBlocked() &&
+                        (item.MoveToContainer(c, r.Slot, false) || item.MoveToContainer(c, -1, false)))
+                        return true;
+                    foreach (var alt in new[] { inv.containerMain, inv.containerBelt })
                         if (alt != null && alt != c && !alt.IsLocked() && !alt.PlayerItemInputBlocked() && item.MoveToContainer(alt, -1, false))
                             return true;
                 }
