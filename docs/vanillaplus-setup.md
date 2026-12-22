@@ -1,6 +1,6 @@
 # Vanilla+ Solo/Duo/Trio setup guide
 
-A light-touch Vanilla+ setup: vanilla gameplay with a few quality-of-life plugins, 2x gathering, larger raw-resource stacks, weekend-only raiding and a team size limit of 3.
+A light-touch Vanilla+ setup: vanilla gameplay with a few quality-of-life plugins, 2x gathering, 2x crafting speed, larger raw-resource stacks, weekend-only raiding and a team size limit of 3.
 
 Compatibility target: Rust Protocol 2638 / Unity 6000, Oxide 2.0.8159.
 
@@ -30,11 +30,28 @@ Copy the plugins you want from `plugins/` into `oxide/plugins/`.
 |---|---|
 | WeekendRaid | Weekend-only raiding. Default window Fri 18:00 - Sun 23:59 in UTC; set `UTC offset for schedule (hours) - 0 = UTC` in `oxide/config/WeekendRaid.json` for your community's timezone. Days are English day names, times are `HH:mm` (24 h). If the schedule is invalid, scheduled raiding stays blocked and a warning is printed. If the start and end fall on the same moment (for example Monday 00:00 to Sunday), the window has zero length and scheduled raiding stays closed; use the admin override to keep raiding open. If the config file is missing, Oxide creates a new one with the defaults; an existing file with an invalid schedule is left unchanged and keeps scheduled raiding blocked. An admin override takes precedence over the schedule. |
 | ShortNight | Half-length nights. |
+| FastCraft | 2x crafting speed (configurable). See Crafting speed (FastCraft) below. |
 | InventorySort | SORT button on the inventory screen. |
 | SimpleWelcome | Join welcome, `/rules`, `/info`. Edit the text in the `.cs` file to match your rules. |
 | ServerAudit | Telemetry log, 3-player authorisation cap on TCs / vehicle privileges / code locks / turrets, stash alerts, `/report`. |
 | SilentGive | Hide admin item gives from global chat. |
 | AdminGod, CheaterTroll | Owner/admin tools only. |
+
+### Crafting speed (FastCraft)
+
+- FastCraft makes crafting faster by a configurable multiplier. It scales the effective vanilla craft time of every user-craftable blueprint on the server, including era-specific craft time overrides. The default is 2x speed (half the vanilla craft time):
+
+```json
+{
+  "Crafting speed multiplier (2 = 2x speed = half craft time, 1 = vanilla)": 2.0
+}
+```
+
+- The value must be between 0.01 and 100; anything else falls back to 2. A value of 1 keeps vanilla craft times. Reload the plugin (`o.reload FastCraft`) after editing `oxide/config/FastCraft.json`.
+- Vanilla workbench tier bonuses and workbench upgrade craft-speed bonuses still apply on top of the multiplier. Industrial crafters use the same blueprint craft times, so they get the same speed-up. Admin `craft.instant` keeps its vanilla behaviour.
+- The in-game crafting menu may still show vanilla craft times, because the client reads its own blueprint data. The server-side craft timer uses the faster time for newly started crafts; a craft already in progress keeps its current duration.
+- `o.unload FastCraft` restores vanilla craft times immediately.
+- Why it is included: the uMod CraftingController plugin (3.3.7) does not compile on Rust Protocol 2638, because it uses `ItemCraftTask.cancelled`, which no longer exists. FastCraft is a small original plugin that only changes crafting speed.
 
 ### Team limit (ServerAudit)
 
