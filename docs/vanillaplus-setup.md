@@ -1,0 +1,128 @@
+# Vanilla+ Solo/Duo/Trio setup guide
+
+A light-touch Vanilla+ setup: vanilla gameplay with a few quality-of-life plugins, 2x gathering, larger raw-resource stacks, weekend-only raiding and a team size limit of 3.
+
+Compatibility target: Rust Protocol 2638 / Unity 6000, Oxide 2.0.8159.
+
+## 1. Example `server.cfg`
+
+`server/YOUR_SERVER_IDENTITY/cfg/server.cfg` (the path depends on your host). Replace every placeholder value with your own.
+
+```
+server.hostname "My Vanilla+ Solo/Duo/Trio"
+server.maxplayers 50
+server.gamemode vanilla
+server.tags "monthly"
+relationshipmanager.maxteamsize "3"
+decayentity.demolish_seconds "1800"
+```
+
+- `relationshipmanager.maxteamsize "3"` limits in-game teams to trios.
+- `decayentity.demolish_seconds "1800"` gives a 30-minute hammer demolish window (vanilla default is 600).
+- ServerAudit sets `server.max_privilege_auths` to 3 while it is loaded (and restores the previous value on unload) so tool cupboards and vehicle privileges refuse a 4th authorisation on every path.
+- Keep RCON credentials, server IP and ports out of any file you share.
+
+## 2. Plugins
+
+Copy the plugins you want from `plugins/` into `oxide/plugins/`.
+
+| Plugin | Suggested use |
+|---|---|
+| WeekendRaid | Weekend-only raiding. Default window Fri 18:00 - Sun 23:59 in UTC; set `UTC offset for schedule (hours) - 0 = UTC` in `oxide/config/WeekendRaid.json` for your community's timezone. Days are English day names, times are `HH:mm` (24 h). If the schedule is invalid, scheduled raiding stays blocked and a warning is printed. |
+| ShortNight | Half-length nights. |
+| InventorySort | SORT button on the inventory screen. |
+| SimpleWelcome | Join welcome, `/rules`, `/info`. Edit the text in the `.cs` file to match your rules. |
+| ServerAudit | Telemetry log, 3-player authorisation cap on TCs / vehicle privileges / code locks / turrets, stash alerts, `/report`. |
+| SilentGive | Hide admin item gives from global chat. |
+| AdminGod, CheaterTroll | Owner/admin tools only. |
+
+### Team limit (ServerAudit)
+
+- A new authorisation is blocked when the tool cupboard, auto turret or code lock (main + guest list) already has 3 unique authorised players. This covers self-authorise, assigning a friend (`OnCupboardAssign` / `OnTurretAssign`) and entering a code.
+- Changing a code lock's main or guest code is blocked if the resulting combined main + guest list would have more than 3 players.
+- Friend-list bulk authorisation raises no Oxide hook. Cupboards and vehicle privileges are capped natively by `server.max_privilege_auths 3`. Auto turrets ignore that setting, so ServerAudit also sweeps every 5 seconds (and just after a turret loot session ends) and removes any authorisations above 3 on cupboards, vehicle privileges, auto turrets and code locks (keeping the owner). It logs `team_limit_reconciled` and alerts online admins. Turret bulk authorisation can therefore exceed 3 only until the next sweep.
+- WeekendRaid cannot protect wallpaper: Rust applies wallpaper damage and removal outside the damage hooks plugins can block, so wallpaper is cosmetic and may still be damaged during protected hours.
+- Server admins are not blocked when authorising, but the sweep still trims lists above 3.
+
+### Raid protection (WeekendRaid)
+
+Outside raid hours, damage to protected player bases is allowed only for:
+- the entity owner,
+- a player directly authorised on the covering tool cupboard,
+- holders of `weekendraid.bypass`.
+
+Teammates are **not** exempt unless `Allow teammates of authorised players or of the entity owner to damage bases outside raid hours` is set to `true`. Decay and damage from non-player sources (helicopter, Bradley, NPCs, animals) are not blocked. Explosion or fire damage that cannot be attributed to any player is blocked on protected bases while `Block unattributed explosion and fire damage to protected bases outside raid hours` is `true` (default).
+
+Optional third-party uMod plugins used in this setup (download from umod.org; see Credits below): GatherManager (2x), StackSizeController (5,000 raw resource stacks), Backpacks (small keep-on-death pouch), QuickSort, SortButton, FurnaceSplitter, NTeleportation (1 home), NoEscape (can block home teleport in combat/raid; raid blocking needs the matching NoEscape permissions such as `noescape.raid.tpblock`, and combat blocking is off by default in NoEscape and needs its combat settings plus `noescape.combat.tpblock`, or NTeleportation's own NoEscape integration enabled), RemoverTool, BlueprintShare, and admin tools AdminRadar, Vanish, EntityOwner and BoxLooters.
+
+## 3. Permissions model
+
+Keep admin permissions out of the `default` group.
+
+```
+# Players
+oxide.grant group default inventorysort.use
+oxide.grant group default backpacks.use
+oxide.grant group default backpacks.keepondeath
+oxide.grant group default backpacks.gui
+oxide.grant group default removertool.normal
+oxide.grant group default nteleportation.home
+oxide.grant group default blueprintshare.use
+
+# Admins (example group "admin")
+oxide.grant group admin admingod.use
+oxide.grant group admin removertool.admin
+
+# Owner-only tools: grant to a single SteamID
+oxide.grant user STEAMID64 cheatertroll.use
+```
+
+- `/troll` and the `troll` console command require `cheatertroll.use` for every connected player, including moderators and admins. The server console and RCON can always use `troll`.
+- `/god` is available to server admins/moderators and holders of `admingod.use`. God mode is removed automatically if the player stops being an admin and does not hold `admingod.use`.
+
+Optional, only after testing on a staging server: `oxide.grant group default quicksort.use`, `oxide.grant group default sortbutton.use`, `oxide.grant group default quicksort.lootall` and `oxide.grant group default furnacesplitter.use`. QuickSort and SortButton move items between containers on the player's behalf, and Loot All and furnace splitting change upstream item handling; these third-party paths may not apply every vanilla check, so grant them only after testing. InventorySort (`/sort`) is the built-in sorting option for this kit.
+
+Check with `oxide.show group default` and `oxide.show group admin`.
+
+## 4. Prison Wallet icon (Backpacks)
+
+Backpacks can show a custom GUI button image. The reliable way is a direct `https://` PNG URL in `oxide/config/Backpacks.json`; the Rust client downloads it itself. Backpacks only uses the image URL when `Skin Id` is `0` (its default is a non-zero skin), so set both.
+
+1. Host `assets/icons/prison-wallet-256.png` at a public HTTPS URL that serves the raw PNG (for example a `raw.githubusercontent.com` URL from a public repository).
+2. In `oxide/config/Backpacks.json` set:
+
+```json
+"GUI Button": {
+  "Enabled": true,
+  "Skin Id": 0,
+  "Image": "https://example.com/prison-wallet-256.png"
+}
+```
+
+3. Reload Backpacks (`oxide.reload Backpacks`). Players may need to reconnect to see a newly changed image.
+
+Other Prison Wallet settings used in this setup: `Backpack size > Default size` = 4, `Drop on Death (true/false)` = false, `Erase on Death (true/false)` = false, `Clear on wipe > Enabled` = false, and `Item restrictions > Enabled` = true with raid items in `Item restrictions > Default ruleset > Disallowed item short names` (e.g. `explosive.timed`, `explosive.satchel`, `ammo.rocket.basic`, `rocket.launcher`).
+
+## 5. Credits and third-party licenses
+
+The plugins in `plugins/` are original work by r3qz0r, written for the Oxide/uMod API. Rust is developed by [Facepunch Studios](https://rust.facepunch.com/). The plugins run on the [Oxide/uMod](https://umod.org/) modding framework.
+
+Third-party plugins named in this guide are separate works by their authors. They are not bundled or modified in this repository and remain under their authors' licenses:
+
+- Backpacks - WhiteThunder - https://umod.org/plugins/backpacks
+- Sort Button - WhiteThunder, MON@H - https://umod.org/plugins/sort-button
+- Quick Sort - MON@H - https://umod.org/plugins/quick-sort
+- Furnace Splitter - FastBurst - https://umod.org/plugins/furnace-splitter
+- Gather Manager - Mughisi - https://umod.org/plugins/gather-manager
+- Stack Size Controller - AnExiledDev/patched by chrome - https://umod.org/plugins/stack-size-controller
+- NTeleportation - nivex - https://umod.org/plugins/nteleportation
+- No Escape - Calytic - https://umod.org/plugins/no-escape
+- Remover Tool - Reneb/Fuji/Arainrr/Tryhard - https://umod.org/plugins/remover-tool
+- Blueprint Share - c_creep, modified by SeesAll - https://umod.org/plugins/blueprint-share
+- Admin Radar - nivex - https://umod.org/plugins/admin-radar
+- Entity Owner - Calytic - https://umod.org/plugins/entity-owner
+- BoxLooters - 4seti / k1lly0u - https://umod.org/plugins/box-looters
+- Vanish - Whispers88 - https://umod.org/plugins/vanish
+- Automatic Authorization - k1lly0u/Arainrr/ADS - https://umod.org/plugins/automatic-authorization (referenced only as an optional plugin name)
+
+See also the Credits section in the [README](../README.md).
