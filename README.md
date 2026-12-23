@@ -23,6 +23,8 @@ The plugins use Rust/Oxide APIs as of this build. After a Rust or Oxide update, 
 | `ShortNight.cs` | Halves night length without changing daytime; restores the original day length on unload. | server admin |
 | `SilentGive.cs` | Hides the global chat broadcast when admins spawn items; the give is still written to the server log and to `oxide/logs/SilentGive/`. | none |
 | `SimpleWelcome.cs` | Short join welcome, `/rules`, `/info` (also `/help`, `/commands`), and `/home help\|set\|cancel` aliases for NTeleportation (only while NTeleportation is loaded). | none |
+| `SlowItemWear.cs` | Scales durability loss for ranged weapons (guns, bows, crossbows, launchers, flamethrowers) and their wearing barrel attachments (silencers, muzzle brake, muzzle boost) by a configurable multiplier (default 0.5 = half the wear, twice the lifespan). Melee, tools, armour, clothing and use-counters such as torches are untouched. | none |
+| `SlowLanternFuel.cs` | Slows fuel burn on an explicit allowlist of lanterns only (lantern, tunalight, skull tunalight, Chinese lanterns, jack-o-lanterns, carvable pumpkin) by a configurable factor (default 100x: 1 low grade fuel lasts about 16 h 40 min instead of 10 min). Furnaces, campfires, BBQs, fireplaces and every other fuel-burning entity are untouched. | none |
 | `WeekendRaid.cs` | Weekend-only raiding (default Fri 18:00 - Sun 23:59 UTC, configurable days and UTC offset). `/raid` shows status; admins can override open/close. | `weekendraid.admin`, `weekendraid.bypass` |
 
 ### `assets/icons/`
@@ -51,6 +53,7 @@ These plugins write operational data on the server (player SteamIDs, names, posi
 | InventorySort | `oxide/data/InventorySort.json` (players who hid the button) |
 | WeekendRaid | `oxide/data/WeekendRaid.json` (admin override, explosive ownership memory) |
 | SilentGive | `oxide/logs/SilentGive/` |
+| SlowLanternFuel | `oxide/data/SlowLanternFuel.json` (per-lantern burn progress keyed by entity ID, plus the slowdown factor and a save timestamp; no player identifiers) |
 
 ## Credits and third-party licenses
 

@@ -1,6 +1,6 @@
 # Vanilla+ Solo/Duo/Trio setup guide
 
-A light-touch Vanilla+ setup: vanilla gameplay with a few quality-of-life plugins, 2x gathering, 2x crafting speed, larger raw-resource stacks, weekend-only raiding and a team size limit of 3.
+A light-touch Vanilla+ setup: vanilla gameplay with a few quality-of-life plugins, 2x gathering, 2x crafting speed, much slower lantern fuel burn, half weapon wear, larger raw-resource stacks, weekend-only raiding and a team size limit of 3.
 
 Compatibility target: Rust Protocol 2638 / Unity 6000, Oxide 2.0.8159.
 
@@ -35,6 +35,8 @@ Copy the plugins you want from `plugins/` into `oxide/plugins/`.
 | SimpleWelcome | Join welcome, `/rules`, `/info`. Edit the text in the `.cs` file to match your rules. |
 | ServerAudit | Telemetry log, 3-player authorisation cap on TCs / vehicle privileges / code locks / turrets, stash alerts, `/report`. |
 | SilentGive | Hide admin item gives from global chat. |
+| SlowLanternFuel | Lanterns burn fuel 100x slower (configurable). See Lantern fuel (SlowLanternFuel) below. |
+| SlowItemWear | Ranged weapons and barrel attachments lose condition at half speed (configurable). See Weapon wear (SlowItemWear) below. |
 | AdminGod, CheaterTroll | Owner/admin tools only. |
 
 ### Crafting speed (FastCraft)
@@ -52,6 +54,50 @@ Copy the plugins you want from `plugins/` into `oxide/plugins/`.
 - The in-game crafting menu may still show vanilla craft times, because the client reads its own blueprint data. The server-side craft timer uses the faster time for newly started crafts; a craft already in progress keeps its current duration.
 - `o.unload FastCraft` restores vanilla craft times immediately.
 - Why it is included: the uMod CraftingController plugin (3.3.7) does not compile on Rust Protocol 2638, because it uses `ItemCraftTask.cancelled`, which no longer exists. FastCraft is a small original plugin that only changes crafting speed.
+
+### Lantern fuel (SlowLanternFuel)
+
+- SlowLanternFuel slows fuel consumption on an explicit allowlist of fuel-burning lanterns only: `lantern.deployed`, `tunalight.deployed`, `tunalight.skull.deployed`, `chineselantern.deployed`, `chineselantern_white.deployed`, `jackolantern.happy`, `jackolantern.angry` and `carvable.pumpkin`. Furnaces, campfires, BBQs, fireplaces, hobo barrels, cauldrons, refineries and every other fuel-burning entity keep vanilla behaviour.
+- It skips all but one fuel-consumption cycle out of every N (N = the slowdown factor) and tracks the progress per lantern in `oxide/data/SlowLanternFuel.json`, so the slowdown survives plugin reloads and restarts. Entries are cleaned up when a lantern is destroyed, on server save and on map wipe.
+
+```json
+{
+  "Slowdown factor (20 = lantern fuel lasts 20x as long as vanilla, 1 = vanilla)": 100.0,
+  "Lantern prefabs affected (ShortPrefabName allowlist; nothing else is ever changed)": [
+    "lantern.deployed",
+    "tunalight.deployed",
+    "tunalight.skull.deployed",
+    "chineselantern.deployed",
+    "chineselantern_white.deployed",
+    "jackolantern.happy",
+    "jackolantern.angry",
+    "carvable.pumpkin"
+  ]
+}
+```
+
+- The factor must be between 1 and 10000; anything else falls back to 100. A value of 1 is vanilla. Reload with `o.reload SlowLanternFuel` after editing `oxide/config/SlowLanternFuel.json`.
+- Burn times (vanilla: 1 low grade fuel = 10 min, 1 wood in a jack-o-lantern or pumpkin = 40 s): at 20x, 1 low grade fuel lasts 3 h 20 min; at 100x it lasts 16 h 40 min and 100 fuel about 69 days; 1 wood lasts about 1 h 7 min at 100x.
+- None of these lanterns produce charcoal, so slowing them cannot be used to farm charcoal.
+
+### Weapon wear (SlowItemWear)
+
+- SlowItemWear multiplies the condition lost by ranged weapons (firearms, bows, crossbows, nailgun, speargun, launchers, flamethrowers; detected automatically from the item's held-entity prefab) and by weapon barrel attachments that wear out (silencers, muzzle brake, muzzle boost). Melee weapons, tools, armour, clothing, torches, diving gear and other use-counters are not touched.
+- Every condition loss on an affected item is multiplied, including the final hit, so an item at the default 0.5 simply lasts about twice as many shots or swings before it breaks.
+
+```json
+{
+  "Wear multiplier (0.5 = items lose half as much condition and last 2x as long, 1 = vanilla)": 0.5,
+  "Affect ranged weapons (auto-detected from the item's held-entity prefab: guns, bows, crossbows, launchers, flamethrowers; no melee, tools or armour)": true,
+  "Also affect weapon barrel attachments that wear out (weapon.mod.* with condition: silencers, muzzle brake, muzzle boost)": true,
+  "Extra item shortnames affected (added on top of the detected items)": [],
+  "Item shortnames never affected (exclusion always wins)": []
+}
+```
+
+- The multiplier must be between 0.01 and 10; anything else falls back to 0.5. A value of 1 is vanilla. Reload with `o.reload SlowItemWear` after editing `oxide/config/SlowItemWear.json`.
+- Repair bench costs and the maximum-condition loss from repairs are unchanged.
+- Items that wear through other mechanics (car engine parts, handcuffs, parachutes, vehicle modules, thrown boomerang impacts) do not go through the condition-loss hook and stay vanilla.
 
 ### Team limit (ServerAudit)
 
